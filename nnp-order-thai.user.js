@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         NNP 発注商品名のタイ語表示
-// @description  インフォマート通常版の発注リストでNNPの商品名の下にタイ語を表示
-// @version      2.0.0
+// @description  インフォマート通常版の発注リストにNNPのタイ語名と登録済み商品写真を表示
+// @version      2.1.0
 // @match        https://www2.infomart.co.jp/trade/order_my_catalog.page*
 // @run-at       document-end
 // @inject-into  content
 // @grant        GM.xmlHttpRequest
+// @grant        GM.getValue
+// @grant        GM.setValue
 // @connect      maespiceroad-sys.github.io
 // ==/UserScript==
 
@@ -212,60 +214,223 @@
     ["51215265", "ตะไคร้สด"],
     ["51215266", "ข่าสด 1 กก."]
   ];
-  let byId = new Map(initialLabels);
-  const catalogUrl = "https://maespiceroad-sys.github.io/nnp-chrome-thai-setup/nnp-products.json";
+  let byId = new Map(initialLabels.map(([id, thai]) => [id, { thai }]));
+  const dataRoot = "https://maespiceroad-sys.github.io/nnp-chrome-thai-setup/";
+  const catalogKey = "nnp-catalog-v1";
+  const refreshInterval = 72 * 60 * 60 * 1000;
+  const retryInterval = 15 * 60 * 1000;
+  const maxPhotoSize = 64 * 1024;
+  const photoTypes = { jpg: "image/jpeg", png: "image/png", webp: "image/webp" };
 
   function parseCatalog(records) {
     if (!Array.isArray(records)) throw new Error("Invalid catalog");
-    const labels = new Map();
+    const products = new Map();
     for (const record of records) {
-      if (!Array.isArray(record) || record.length !== 3) throw new Error("Invalid product");
-      const [id, name, thai] = record;
-      if (typeof id !== "string" || !/^\d+$/.test(id) || labels.has(id) ||
+      if (!Array.isArray(record) || record.length < 3 || record.length > 4) {
+        throw new Error("Invalid product");
+      }
+      const [id, name, thai, photo] = record;
+      if (typeof id !== "string" || !/^\d+$/.test(id) || products.has(id) ||
           typeof name !== "string" || !name.trim() ||
           typeof thai !== "string" || !thai.trim()) {
         throw new Error("Invalid product");
       }
-      labels.set(id, thai);
+      const validPhoto = typeof photo === "string" &&
+        /^\d+(?:-[a-z0-9]+)*\.(?:jpg|png|webp)$/.test(photo) &&
+        [`${id}.`, `${id}-`].some(prefix => photo.startsWith(prefix));
+      products.set(id, { thai, photo: validPhoto ? photo : undefined });
     }
-    return labels;
+    return products;
   }
 
-  async function refreshCatalog() {
+  async function readCache(key) {
     try {
-      const response = await GM.xmlHttpRequest({
-        method: "GET",
-        url: catalogUrl + "?v=" + Date.now(),
-        timeout: 5000,
-        responseType: "text"
-      });
-      if (response.status !== 200) return;
-      byId = parseCatalog(JSON.parse(response.responseText));
-      showThaiLabels();
+      return await GM.getValue(key);
     } catch {
-      // The bundled labels remain available if GitHub cannot be reached.
+      return undefined;
     }
   }
 
-  function showThaiLabels() {
+  async function writeCache(key, value) {
+    try {
+      await GM.setValue(key, value);
+    } catch {
+      // The current page can still use the downloaded data.
+    }
+  }
+
+  function isFresh(timestamp) {
+    const age = Date.now() - timestamp;
+    return Number.isFinite(timestamp) && age >= 0 && age < refreshInterval;
+  }
+
+  function request(path, responseType) {
+    return GM.xmlHttpRequest({
+      method: "GET",
+      url: dataRoot + path + "?v=" + Date.now(),
+      timeout: 5000,
+      responseType
+    });
+  }
+
+  let nextCheck = 0;
+  let refreshTimer;
+  let checkingCatalog = false;
+  async function checkCatalog() {
+    if (document.visibilityState === "hidden" || checkingCatalog || Date.now() < nextCheck) return;
+    checkingCatalog = true;
+    try {
+      const cached = await readCache(catalogKey);
+      try {
+        if (cached) {
+          byId = parseCatalog(cached.records);
+          showProducts();
+          if (isFresh(cached.timestamp)) {
+            nextCheck = cached.timestamp + refreshInterval;
+            return;
+          }
+        }
+      } catch {
+        // A damaged cache is replaced by the next valid download.
+      }
+      nextCheck = Date.now() + retryInterval;
+      const response = await request("nnp-products.json", "text");
+      if (response.status !== 200) return;
+      const records = JSON.parse(response.responseText);
+      byId = parseCatalog(records);
+      const timestamp = Date.now();
+      nextCheck = timestamp + refreshInterval;
+      photoRevision += 1;
+      photoLoads.clear();
+      showProducts();
+      await writeCache(catalogKey, { timestamp, records });
+    } catch {
+      // Keep the last valid dictionary or the bundled labels.
+    } finally {
+      checkingCatalog = false;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(checkCatalog, Math.max(0, nextCheck - Date.now()));
+    }
+  }
+
+  async function loadPhoto(id, photo) {
+    const type = photoTypes[photo.split(".").pop()];
+    const key = `nnp-photo-${id}`;
+    const cached = await readCache(key);
+    let previous;
+    if (cached?.photo === photo && typeof cached.data === "string" &&
+        cached.data.length <= Math.ceil(maxPhotoSize / 3) * 4) {
+      try {
+        const bytes = Uint8Array.from(atob(cached.data), char => char.charCodeAt(0));
+        previous = await createImageBitmap(new Blob([bytes], { type }));
+        if (isFresh(cached.timestamp)) return previous;
+      } catch {
+        // Fetch a fresh copy if the cached thumbnail is damaged.
+      }
+    }
+    try {
+      const response = await request("photos/" + photo, "blob");
+      const blob = response.response;
+      if (response.status !== 200 || blob?.type !== type || blob.size > maxPhotoSize) return previous;
+      const image = await createImageBitmap(blob);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      void writeCache(key, { photo, data: btoa(binary), timestamp: Date.now() });
+      previous?.close();
+      return image;
+    } catch {
+      return previous;
+    }
+  }
+
+  let photoRevision = 0;
+  const photoLoads = new Map();
+  const photoStates = new WeakMap();
+  const waitingForPhotos = new Set();
+  const photoObserver = typeof IntersectionObserver === "function" && typeof createImageBitmap === "function"
+    ? new IntersectionObserver(entries => {
+        for (const { target, isIntersecting } of entries) {
+          if (!isIntersecting) continue;
+          photoObserver.unobserve(target);
+          waitingForPhotos.delete(target);
+          void drawPhoto(target).catch(() => {});
+        }
+      }, { rootMargin: "100px" })
+    : null;
+
+  async function drawPhoto(label) {
+    const state = photoStates.get(label);
+    if (!state || !label.isConnected) return;
+    const { id, photo } = state;
+    if (!photoLoads.has(photo)) photoLoads.set(photo, loadPhoto(id, photo));
+    const image = await photoLoads.get(photo);
+    if (!image || !label.isConnected || photoStates.get(label) !== state) return;
+    const scale = Math.min(72 / image.width, 56 / image.height, 1);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    canvas.style.display = "block";
+    canvas.style.maxWidth = "100%";
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", "商品写真");
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    state.canvas?.remove();
+    state.canvas = canvas;
+    label.append(canvas);
+  }
+
+  function setPhoto(label, id, photo) {
+    if (!photoObserver) return;
+    const existing = photoStates.get(label);
+    if (existing?.photo === photo && (!photo || existing.revision === photoRevision)) return;
+    const canvas = existing?.photo === photo ? existing?.canvas : undefined;
+    if (!canvas) existing?.canvas?.remove();
+    photoObserver.unobserve(label);
+    waitingForPhotos.delete(label);
+    if (photo) {
+      photoStates.set(label, { id, photo, revision: photoRevision, canvas });
+      waitingForPhotos.add(label);
+      photoObserver.observe(label);
+    } else {
+      photoStates.delete(label);
+    }
+  }
+
+  function showProducts() {
+    for (const label of waitingForPhotos) {
+      if (!label.isConnected) {
+        photoObserver.unobserve(label);
+        waitingForPhotos.delete(label);
+      }
+    }
     for (const link of document.querySelectorAll('a[href*="prod_detail.page"]')) {
       if (!link.closest("tr")) continue;
       const details = new URL(link.href, location.href);
       if (details.origin !== location.origin || details.pathname !== "/buyer/search/prod_detail.page") continue;
 
-      const thai = byId.get(details.searchParams.get("pid"));
+      const id = details.searchParams.get("pid");
+      const product = byId.get(id);
       const existing = link.nextElementSibling;
       if (existing && existing.hasAttribute("data-nnp-thai-904")) {
-        if (!thai) existing.remove();
-        else if (existing.textContent !== thai) existing.textContent = thai;
-      } else if (thai) {
+        if (!product) {
+          setPhoto(existing, id, undefined);
+          existing.remove();
+        } else {
+          if (existing.firstChild.textContent !== product.thai) existing.firstChild.textContent = product.thai;
+          setPhoto(existing, id, product.photo);
+        }
+      } else if (product) {
         const label = document.createElement("span");
         label.setAttribute("data-nnp-thai-904", "");
         label.lang = "th";
         label.style.display = "block";
         label.style.pointerEvents = "none";
-        label.textContent = thai;
+        label.textContent = product.thai;
         link.insertAdjacentElement("afterend", label);
+        setPhoto(label, id, product.photo);
       }
     }
   }
@@ -277,10 +442,12 @@
     updateQueued = true;
     requestAnimationFrame(() => {
       updateQueued = false;
-      showThaiLabels();
+      showProducts();
     });
   });
-  showThaiLabels();
+  showProducts();
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
-  void refreshCatalog();
+  document.addEventListener("visibilitychange", checkCatalog);
+  window.addEventListener("pageshow", checkCatalog);
+  void checkCatalog();
 })();
